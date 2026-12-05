@@ -1,0 +1,7 @@
+# Training + serving + tests. The model is trained and served with the same scikit-learn version.
+-r requirements-serve.txt
+google-cloud-storage==3.1.0
+python-dotenv==1.1.0
+pytest==8.3.5
+httpx==0.28.1
+ruff==0.11.2

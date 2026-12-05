@@ -1,0 +1,124 @@
+name: CI/CD - train, test, build, push
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "assets/**"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Only one deploy at a time so two runs can't race on the model version.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  REGION: us-east4
+  REPOSITORY_NAME: my-repo
+  IMAGE: breast-cancer-classifier
+
+jobs:
+  test:
+    name: Lint and unit tests (py${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip            # caches pip downloads keyed on requirements*.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Lint
+        run: ruff check .
+
+      - name: Run tests (GCP is mocked, no credentials needed)
+        run: pytest -v
+
+  train-and-deploy:
+    name: Train, gate, build and push image
+    needs: test
+    # Deploy only from main; pull requests just run the tests.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write          # lets GitHub mint an OIDC token for Workload Identity Federation
+    env:
+      GCS_BUCKET_NAME: ${{ vars.GCS_BUCKET_NAME }}
+      VERSION_FILE_NAME: ${{ vars.VERSION_FILE_NAME || 'model_version.txt' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Authenticate to Google Cloud (keyless)
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.WIF_PROVIDER }}
+          service_account: ${{ vars.WIF_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v3
+
+      - name: Train, apply quality gate, upload to GCS
+        id: train
+        run: python -m src.train_and_save_model
+
+      - name: Build Docker image
+        env:
+          IMAGE_URI: ${{ env.REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ env.REPOSITORY_NAME }}/${{ env.IMAGE }}
+          MODEL_VERSION: ${{ steps.train.outputs.model_version }}
+        run: |
+          docker build --build-arg MODEL_VERSION=$MODEL_VERSION \
+            -t $IMAGE_URI:v$MODEL_VERSION \
+            -t $IMAGE_URI:latest \
+            -t $IMAGE_URI:sha-${GITHUB_SHA::7} .
+          echo "IMAGE_URI=$IMAGE_URI" >> "$GITHUB_ENV"
+
+      - name: Smoke test the container before pushing
+        env:
+          MODEL_VERSION: ${{ steps.train.outputs.model_version }}
+        run: |
+          docker run -d --name smoke -p 8080:8080 $IMAGE_URI:v$MODEL_VERSION
+          for i in $(seq 1 30); do curl -sf localhost:8080/health && break; sleep 1; done
+          curl -sf localhost:8080/health | grep -q "\"model_version\":$MODEL_VERSION"
+          python scripts/sample_request.py | curl -sf -X POST localhost:8080/predict \
+            -H 'Content-Type: application/json' -d @- | tee /tmp/predict.json
+          grep -q diagnosis /tmp/predict.json
+          docker rm -f smoke
+
+      - name: Push to Artifact Registry
+        env:
+          MODEL_VERSION: ${{ steps.train.outputs.model_version }}
+        run: |
+          gcloud auth configure-docker ${{ env.REGION }}-docker.pkg.dev --quiet
+          docker push --all-tags $IMAGE_URI
+
+      - name: Job summary
+        env:
+          O: ${{ toJSON(steps.train.outputs) }}
+        run: |
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json, os
+          o = json.loads(os.environ["O"])
+          print(f"## Model v{o['model_version']} published\n")
+          print("| Metric | Value |\n|---|---|")
+          for k in ["accuracy", "f1", "precision", "recall", "malignant_recall", "roc_auc"]:
+              print(f"| {k} | {o[k]} |")
+          print(f"\n**Image:** `{os.environ['IMAGE_URI']}:v{o['model_version']}` (also `latest`)")
+          print(f"\n**Artifacts:** `gs://{os.environ['GCS_BUCKET_NAME']}/trained_models/v{o['model_version']}/`")
+          PY
