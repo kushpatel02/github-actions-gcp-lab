@@ -221,7 +221,3 @@ gcloud iam service-accounts delete github-cicd@<project-id>.iam.gserviceaccount.
 | Local `port is already allocated` | Map another port: `docker run -p 8085:8080 ...`. |
 
 ---
-
-## Screenshots
-
-_Added after the first pipeline run._
